@@ -10,6 +10,15 @@ class XModem {
 		static const int receiveDelay;
 		//retry limit when receiving
 		static const int rcvRetryLimit;
+		//retry limit when transmitting (per frame)
+		static const int sndRetryLimit;
+		//retry limit for EOT ack
+		static const int eotRetryLimit;
+		//timeout while waiting for the start of the next frame
+		//(after ACK, NACK, or in receiveFrames idle wait)
+		static const int frameStartTimeout;
+		//idle window used by purgeInput() to drain stale bytes
+		static const int purgeIdleDelay;
 		//holds readed byte (due to dataAvail())
 		int byte;
 		//expected block number
@@ -30,6 +39,9 @@ class XModem {
 		bool dataAvail(int delay);
 		int dataRead(int delay);
 		void dataWrite(char symbol);
+		//drop any pending bytes so a corrupted/partial frame
+		//doesn't desync the next read
+		void purgeInput(void);
 		bool receiveFrameNo(void);
 		bool receiveData(void);
 		bool checkCrc(void);

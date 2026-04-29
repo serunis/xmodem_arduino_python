@@ -23,9 +23,14 @@ int recvChar (int msDelay)
     else
     {
       //Serial.setTimeout(msDelay);
-      char ret = 0;
-      gModemSerial->readBytes(&ret, 1); // 1 byte return
-      return ret;
+      // Use unsigned byte to avoid sign-extension when the high bit is set:
+      // a signed char of 0xFF would be returned as -1, which is the same
+      // sentinel this function uses for timeout, making valid data bytes
+      // 0x80..0xFF indistinguishable from a read failure.
+      uint8_t ret = 0;
+      if (gModemSerial->readBytes(&ret, 1) != 1)
+        return -1;
+      return (int)ret;
     }
   }
   return -1;
