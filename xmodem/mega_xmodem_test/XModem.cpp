@@ -14,6 +14,14 @@ const unsigned char XModem::CAN =  0x18;
 
 const int XModem::receiveDelay=7000;
 const int XModem::rcvRetryLimit = 10;
+const int XModem::sndRetryLimit = 10;
+const int XModem::eotRetryLimit = 10;
+//Wait long enough to ride out brief link drops while idle between
+//frames. Falling back to the old 100ms here meant any glitch that
+//delayed the next SOH past 100ms tripped the default/garbage path
+//and aborted the whole transfer.
+const int XModem::frameStartTimeout = 3000;
+const int XModem::purgeIdleDelay = 200;
 
 
 
@@ -58,6 +66,17 @@ int XModem::dataRead(int delay)
 void XModem::dataWrite(char symbol)
 {
 	this->sendChar(symbol);
+}
+void XModem::purgeInput(void)
+{
+	// Discard the one-byte pushback first.
+	this->byte = -1;
+	// Then drain anything still arriving on the wire. Each successful
+	// read resets the idle window, so a sender that is mid-frame can
+	// finish dumping its bytes before we treat the line as quiet.
+	while (this->recvChar(XModem::purgeIdleDelay) != -1) {
+		// keep draining
+	}
 }
 bool XModem::receiveFrameNo()
 {
@@ -133,24 +152,30 @@ bool XModem::receiveFrames(transfer_t transfer)
 	this->blockNoExt = 1;
 	this->retries = 0;
 	while (1) {
-		char cmd = this->dataRead(100);
+		// Wait long enough for the sender to actually start the next
+		// frame. A short 100ms wait used to drop us into the garbage
+		// branch and abort on the slightest delay.
+		int cmd = this->dataRead(XModem::frameStartTimeout);
 		switch(cmd){
 			case XModem::SOH:
 				if (!this->receiveFrameNo()) {
+					this->purgeInput();
 					if (this->sendNack())
 						break;
 					else
 						return false;
 				}
-				if (!this->receiveData()) {	
+				if (!this->receiveData()) {
+					this->purgeInput();
 					if (this->sendNack())
 						break;
 					else
 						return false;
-					
+
 				};
 				if (transfer == Crc) {
 					if (!this->checkCrc()) {
+						this->purgeInput();
 						if (this->sendNack())
 							break;
 						else
@@ -158,6 +183,7 @@ bool XModem::receiveFrames(transfer_t transfer)
 					}
 				} else {
 					if(!this->checkChkSum()) {
+						this->purgeInput();
 						if (this->sendNack())
 							break;
 						else
@@ -165,9 +191,9 @@ bool XModem::receiveFrames(transfer_t transfer)
 					}
 				}
 				//callback
-				if(this->dataHandler != NULL && 
+				if(this->dataHandler != NULL &&
 				   this->repeatedBlock == false)
-					if(!this->dataHandler(this->blockNoExt, 
+					if(!this->dataHandler(this->blockNoExt,
 							  this->buffer, 128)) {
 						return false;
 					}
@@ -178,32 +204,48 @@ bool XModem::receiveFrames(transfer_t transfer)
 					this->blockNo++;
 					this->blockNoExt++;
 				}
-			   	
+				// Successful frame -- give the link a fresh
+				// allowance of retries for the next one.
+				this->retries = 0;
 				break;
 			case XModem::EOT:
 				this->dataWrite(XModem::ACK);
 				return true;
 			case XModem::CAN:
-				//wait second CAN
-				if(this->dataRead(XModem::receiveDelay) ==
+				//Confirm a real cancel by requiring two CANs back
+				//to back. A lone 0x18 from line noise must not
+				//tear down the transfer.
+				if(this->dataRead(XModem::frameStartTimeout) ==
 						XModem::CAN) {
 					this->dataWrite(XModem::ACK);
-					//this->flushInput();
 					return false;
 				}
-				//something wrong
-				this->dataWrite(XModem::CAN);
-				this->dataWrite(XModem::CAN);
-				this->dataWrite(XModem::CAN);
-				return false;
+				//Treat the lone CAN as garbage: drain and NACK.
+				this->purgeInput();
+				if (this->sendNack())
+					break;
+				else
+					return false;
+			case -1:
+				//Idle timeout while waiting for the next frame.
+				//The sender may be slow or temporarily off the
+				//air; prod it with a NACK and keep going up to
+				//the retry limit.
+				if (this->sendNack())
+					break;
+				else
+					return false;
 			default:
-				//something wrong
-				this->dataWrite(XModem::CAN);
-				this->dataWrite(XModem::CAN);
-				this->dataWrite(XModem::CAN);
-				return false;
+				//Unexpected byte on the line (noise or stale
+				//data from a prior aborted frame). Drop it,
+				//drain whatever else came with it, and NACK.
+				this->purgeInput();
+				if (this->sendNack())
+					break;
+				else
+					return false;
 		}
-		
+
 	}
 }
 void XModem::init()
@@ -214,21 +256,23 @@ void XModem::init()
 bool XModem::receive()
 {
 	this->init();
-	
+
 	for (int i =0; i <  16; i++)
 	{
-		this->dataWrite('C');	
-		if (this->dataAvail(1000)) 
+		this->dataWrite('C');
+		if (this->dataAvail(1000))
 			return receiveFrames(Crc);
-	
+
 	}
 	for (int i =0; i <  16; i++)
 	{
-		this->dataWrite(XModem::NACK);	
-		if (this->dataAvail(1000)) 
+		this->dataWrite(XModem::NACK);
+		if (this->dataAvail(1000))
 			return receiveFrames(ChkSum);
 	}
-
+	// Sender never showed up; report failure rather than fall off
+	// the end of the function (undefined behaviour).
+	return false;
 }
 unsigned short XModem::crc16_ccitt(char *buf, int size)
 {
@@ -259,6 +303,7 @@ bool XModem::transmitFrames(transfer_t transfer)
 {
 	this->blockNo = 1;
 	this->blockNoExt = 1;
+	int frameRetries = 0;
 	// use this only in unit tetsing
 	//memset(this->buffer, 'A', 128);
 	while(1)
@@ -266,21 +311,27 @@ bool XModem::transmitFrames(transfer_t transfer)
 		//get data
 		if (this->dataHandler != NULL)
 		{
-			if( false == 
-			    this->dataHandler(this->blockNoExt, this->buffer, 
+			if( false ==
+			    this->dataHandler(this->blockNoExt, this->buffer,
 			    128))
 			{
-				//end of transfer
-				this->sendChar(XModem::EOT);
-				//wait ACK
-				if (this->dataRead(XModem::receiveDelay) == 
-					XModem::ACK)
-					return true;
-				else
-					return false;
+				//end of transfer: send EOT and wait for ACK,
+				//retrying a few times so that a single dropped
+				//ACK on the closing handshake doesn't fail the
+				//whole transfer.
+				for (int i = 0; i < XModem::eotRetryLimit; i++) {
+					this->sendChar(XModem::EOT);
+					int eotRet = this->dataRead(XModem::receiveDelay);
+					if (eotRet == XModem::ACK)
+						return true;
+					if (eotRet == XModem::CAN)
+						return false;
+					// NACK or timeout -> retry EOT
+				}
+				return false;
 
-			}			
-			
+			}
+
 		}
 		else
 		{
@@ -288,7 +339,7 @@ bool XModem::transmitFrames(transfer_t transfer)
 			this->sendChar(XModem::CAN);
 			this->sendChar(XModem::CAN);
 			//wait ACK
-			if (this->dataRead(XModem::receiveDelay) == 
+			if (this->dataRead(XModem::receiveDelay) ==
 				XModem::ACK)
 				return true;
 			else
@@ -296,7 +347,7 @@ bool XModem::transmitFrames(transfer_t transfer)
 		}
 		//send SOH
 		this->sendChar(XModem::SOH);
-		//send frame number	
+		//send frame number
 		this->sendChar(this->blockNo);
 		//send inv frame number
 		this->sendChar((unsigned char)(255-(this->blockNo)));
@@ -309,26 +360,38 @@ bool XModem::transmitFrames(transfer_t transfer)
 		} else {
 			unsigned short crc;
 			crc = this->crc16_ccitt(this->buffer, 128);
-			
+
 			this->sendChar((unsigned char)(crc >> 8));
 			this->sendChar((unsigned char)(crc));
-			 
+
 		}
-		//TO DO - wait NACK or CAN or ACK
+		//Wait for ACK / NACK / CAN. Anything else (timeout or noise)
+		//is treated as "no ACK yet" and counted against the per-frame
+		//retry budget so a stuck channel can't loop forever.
 		int ret = this->dataRead(XModem::receiveDelay);
 		switch(ret)
 		{
 			case XModem::ACK: //data is ok - go to next chunk
 				this->blockNo++;
 				this->blockNoExt++;
+				frameRetries = 0;
 				continue;
 			case XModem::NACK: //resend data
+				if (++frameRetries > XModem::sndRetryLimit)
+					return false;
 				continue;
 			case XModem::CAN: //abort transmision
 				return false;
-
+			default:
+				//Timeout or stray byte. Resend the same frame
+				//(blockNo not incremented) up to the retry
+				//limit. The receiver will discard the duplicate
+				//if it actually got the previous copy.
+				if (++frameRetries > XModem::sndRetryLimit)
+					return false;
+				continue;
 		}
-	
+
 	}
 	return false;
 }
